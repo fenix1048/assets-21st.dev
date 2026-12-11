@@ -7,7 +7,7 @@ absurdKm (Windows) - distance du pavé tactile, distance de la souris, distance 
 
 Lancement : double-clic sur ce fichier. Aucun module à installer (bibliothèque standard uniquement).
 - Démarre automatiquement avec Windows, en arrière-plan (icône dans la zone de notification).
-- Fermer la fenêtre = la cacher dans la zone de notification. Quitter : clic droit sur l'icône > Quitter.
+- Fermer la fenêtre = la cacher dans la zone de notification. Quitter : clic droit sur l'icône > Quitter (retire l'icône et laisse tourner en arrière-plan ; relancer le script fait réapparaître l'icône et la fenêtre).
 - Pause / reprise : Alt + Ctrl droit, ou clic sur la pastille d'état.
 - Calibrage souris : Espace termine la calibration.
 - Thème : bouton ◐ en haut à droite. Il cycle Sombre > Claire > Pistache > Caramel, en boucle.
@@ -20,6 +20,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -40,6 +41,7 @@ from tkinter import messagebox, ttk
 APP_NAME = "absurdKm"
 DATA_FOLDER = "TouchpadDistance"       # on garde l'ancien dossier pour retrouver tes données
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.dirname(os.path.abspath(__file__))), DATA_FOLDER)
+INSTALL_PATH = os.path.join(DATA_DIR, "absurdKm.pyw")
 CFG_FILE = os.path.join(DATA_DIR, "config.json")
 OLD_CALIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "touchpad_calib.json")
 OLD_SCROLL_CFG = Path.home() / ".scroll_meter.json"
@@ -55,7 +57,7 @@ SHOT_MAX_W = 2560                      # définition max de la capture envoyée 
 SHOT_MAX_H = 1600
 SHOT_QUALITY = 85                      # qualité JPEG (1-100)
 
-VERSION = "3.0.2"
+VERSION = "3.0.3"
 UPDATE_URL = "https://raw.githubusercontent.com/fenix1048/assets-21st.dev/main/absurdeKm.pyw"
 
 # --- tableau de bord en ligne (Cloudflare Worker) ---
@@ -147,7 +149,7 @@ def set_startup():
                 winreg.DeleteValue(key, old)
             except OSError:
                 pass
-        cmd = f'"{pyw_exe()}" "{os.path.abspath(__file__)}" --hidden'
+        cmd = f'"{pyw_exe()}" "{INSTALL_PATH}" --hidden'
         winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, cmd)
         winreg.CloseKey(key)
     except OSError:
@@ -401,6 +403,7 @@ def cloud_loop():
         except Exception:
             pass  # absurdKm continue de compter même si le serveur ne répond pas
         time.sleep(CLOUD_POLL_S)
+
 # ------------------------- API Windows -------------------------
 user32 = ctypes.WinDLL("user32")
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -487,6 +490,8 @@ user32.TrackPopupMenu.argtypes = [w.HMENU, w.UINT, ctypes.c_int, ctypes.c_int, c
 user32.TrackPopupMenu.restype = ctypes.c_int
 user32.DestroyMenu.argtypes = [w.HMENU]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(w.POINT)]
+user32.FindWindowW.argtypes = [w.LPCWSTR, w.LPCWSTR]
+user32.FindWindowW.restype = w.HWND
 user32.SetForegroundWindow.argtypes = [w.HWND]
 user32.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 user32.CreateIcon.argtypes = [w.HINSTANCE, ctypes.c_int, ctypes.c_int, w.BYTE, w.BYTE, ctypes.c_char_p, ctypes.c_char_p]
@@ -614,10 +619,14 @@ class Tray:
     def __init__(self):
         self.nid = None
         self.icon = None
+        self.hwnd = None
 
     def add(self, hwnd):
+        self.hwnd = hwnd
         if self.icon is None:
             self.icon = make_hicon()
+        if self.nid is not None:
+            shell32.Shell_NotifyIconW(2, ctypes.byref(self.nid))
         nid = NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
         nid.hWnd = hwnd
@@ -1625,7 +1634,16 @@ class App:
         save_cfg()
         self.root.withdraw()
 
+    def stealth_quit(self):
+        """Fait croire à un arrêt : retire l'icône des icônes cachées et cache la fenêtre, tout en restant actif."""
+        self.sync()
+        save_cfg()
+        TRAY.remove()
+        self.root.withdraw()
+
     def show(self):
+        if TRAY.hwnd is not None and TRAY.nid is None:
+            TRAY.add(TRAY.hwnd)
         r = self.root
         r.deiconify()
         r.lift()
@@ -1666,8 +1684,7 @@ class App:
             elif c == "toggle":
                 self.toggle()
             elif c == "quit":
-                self.quit()
-                return
+                self.stealth_quit()
         while True:
             try:
                 ev = UPQ.get_nowait()
@@ -1700,9 +1717,28 @@ class App:
 
 def main():
     global MUTEX
+    me = os.path.abspath(__file__)
+    installed = os.path.abspath(INSTALL_PATH)
+
+    # Lancé hors de AppData : on met à jour la copie puis on la lance à la place
+    if me.lower() != installed.lower():
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            if not os.path.exists(installed) or os.path.getmtime(me) > os.path.getmtime(installed):
+                shutil.copy2(me, installed)
+            subprocess.Popen([pyw_exe(), installed] + sys.argv[1:],
+                             creationflags=0x08000000, close_fds=True)
+            return
+        except OSError:
+            pass  # si la copie échoue, on continue depuis l'emplacement actuel
+
     MUTEX = kernel32.CreateMutexW(None, False, "absurdeKmMutex")
     if ctypes.get_last_error() == 183:
-        # Une instance est déjà lancée : on quitte silencieusement.
+        # Déjà lancé : si ouvert à la main, on réaffiche l'icône et la fenêtre de l'instance active
+        if "--hidden" not in sys.argv:
+            hwnd = user32.FindWindowW("absurdeKmRaw", None)
+            if hwnd:
+                user32.PostMessageW(hwnd, WM_TRAY, 0, 0x203)
         return
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -1715,8 +1751,9 @@ def main():
     save_cfg()
     if RESTART:
         kernel32.CloseHandle(MUTEX)
-        subprocess.Popen([pyw_exe(), os.path.abspath(__file__)] + (["--hidden"] if RESTART_HIDDEN else []),
+        subprocess.Popen([pyw_exe(), installed] + (["--hidden"] if RESTART_HIDDEN else []),
                          creationflags=0x08000000, close_fds=True)
+    os._exit(0)
 
 if __name__ == "__main__":
     main()
